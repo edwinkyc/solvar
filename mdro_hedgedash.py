@@ -6128,7 +6128,7 @@ class MDRODashboardPanel(ctk.CTkFrame):
                         verdict_color = R_POS if max_offdiag < 0.85 else "#f59e0b"
                         ax_corr.set_xlabel(verdict, fontsize=8, color=verdict_color)
                         report_style_ax(ax_corr,
-                            f"Feature Correlation (post-Lasso, n={n_feat})",
+                        f"Feature Correlation (final retained set, n={n_feat})",
                             integer_y=False)
                     else:
                         ax_corr.set_facecolor(R_BG2)
