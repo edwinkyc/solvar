@@ -4702,12 +4702,13 @@ class SensitivityAnalysisDialog(ctk.CTkToplevel):
 
         self._vars: Dict[str, ctk.BooleanVar] = {}
         options = [
-            ("RUN_SENSITIVITY_OUTBREAK_THR", "Outbreak Z-score threshold (1.0 / 1.5 / 2.0)"),
-            ("RUN_SENSITIVITY_DECAY", "Exponential decay half-life (20% / 35% / 50% / none)"),
-            ("RUN_SENSITIVITY_CORR", "Correlation filter threshold (strict / adaptive / loose)"),
-            ("RUN_SENSITIVITY_EE_BOUNDS", "EE λ optimization bound (narrow / standard / wide)"),
-            ("RUN_SENSITIVITY_ENSEMBLE_ABLATION", "Expert ensemble ablation (ML / ML-EE / Baseline-EE / static / SOLVAR)"),
-            ("RUN_SENSITIVITY_DEDUP", "Dedup / colonization-pressure window (7d / 14d / 30d)"),
+            ("RUN_SENSITIVITY_OUTBREAK_THR", "Outbreak Z-score threshold", "(1.0 / 1.5 / 2.0)"),
+            ("RUN_SENSITIVITY_DECAY", "Exponential decay half-life", "(20% / 35% / 50% / none)"),
+            ("RUN_SENSITIVITY_CORR", "Correlation filter threshold", "(strict / adaptive / loose)"),
+            ("RUN_SENSITIVITY_EE_BOUNDS", "EE λ optimization bound", "(narrow / standard / wide)"),
+            ("RUN_SENSITIVITY_ENSEMBLE_ABLATION", "Expert ensemble ablation",
+             "(ML / ML-EE / Baseline-EE / static / SOLVAR)"),
+            ("RUN_SENSITIVITY_DEDUP", "Dedup / colonization-pressure window", "(7d / 14d / 30d)"),
         ]
         for attr, label, note in options:
             var = ctk.BooleanVar(value=getattr(config, attr, False))
