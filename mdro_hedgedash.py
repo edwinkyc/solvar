@@ -5889,14 +5889,17 @@ class MDRODashboardPanel(ctk.CTkFrame):
                     glm_m = glm_dict.get(mdro_key)
                     glm_true, glm_scores, glm_auc, glm_prc = get_curve_data(glm_m)
 
-                    has_curves = ml_true is not None or ee_true is not None or naive_true is not None or arima_true is not None or glm_true is not None
+                    std_ee_m = standalone_ee_dict.get(mdro_key)
+                    std_ee_true, std_ee_scores, std_ee_auc, std_ee_prc = get_curve_data(std_ee_m, is_ee=True)
+
+                    has_curves = (ml_true is not None or ee_true is not None or naive_true is not None
+                                  or arima_true is not None or glm_true is not None or std_ee_true is not None)
 
                     ax_roc = fig.add_subplot(gs_p1[1, 0])
                     if has_curves:
                         ax_roc.plot([0, 1], [0, 1], color=R_MUTED, linewidth=1,
                                     linestyle="--", alpha=0.5, label="Random", zorder=2)
 
-                        # Create a lighter version of the organism's color for ML Only
                         base_rgb = mcolors.to_rgb(defn.color)
                         light_color = tuple(c + (1 - c) * 0.45 for c in base_rgb)
 
@@ -5918,6 +5921,12 @@ class MDRODashboardPanel(ctk.CTkFrame):
                             ax_roc.plot(fpr, tpr, color="#ec4899", linewidth=1.5, linestyle=":", label=auc_label,
                                         zorder=3)
 
+                        if std_ee_true is not None:
+                            fpr, tpr, _ = roc_curve(std_ee_true, std_ee_scores)
+                            auc_label = f"Standalone EE (AUC={std_ee_auc:.3f})" if std_ee_auc is not None else "Standalone EE"
+                            ax_roc.plot(fpr, tpr, color="#0ea5e9", linewidth=1.5, linestyle="-.", label=auc_label,
+                                        zorder=3)
+
                         if ml_true is not None:
                             fpr, tpr, _ = roc_curve(ml_true, ml_scores)
                             auc_label = f"ML Only (AUC={ml_auc:.3f})" if ml_auc is not None else "ML Only"
@@ -5934,7 +5943,7 @@ class MDRODashboardPanel(ctk.CTkFrame):
                         ax_roc.set_ylabel("True Positive Rate", fontsize=9, color=R_TEXT2)
                         ax_roc.set_xlim(-0.02, 1.02)
                         ax_roc.set_ylim(-0.02, 1.02)
-                        ax_roc.legend(fontsize=7, loc="lower right",
+                        ax_roc.legend(fontsize=6, loc="lower right",
                                       facecolor=R_CARD, edgecolor=R_GRID,
                                       labelcolor=R_TEXT2)
                         report_style_ax(ax_roc, "ROC Curve", integer_y=False)
@@ -5957,6 +5966,12 @@ class MDRODashboardPanel(ctk.CTkFrame):
                             baseline = np.sum(ee_true) / len(ee_true)
                         elif naive_true is not None:
                             baseline = np.sum(naive_true) / len(naive_true)
+                        elif std_ee_true is not None:
+                            baseline = np.sum(std_ee_true) / len(std_ee_true)
+                        elif arima_true is not None:
+                            baseline = np.sum(arima_true) / len(arima_true)
+                        elif glm_true is not None:
+                            baseline = np.sum(glm_true) / len(glm_true)
 
                         if baseline is not None:
                             ax_pr.axhline(y=baseline, color=R_MUTED, linewidth=1,
@@ -5985,6 +6000,12 @@ class MDRODashboardPanel(ctk.CTkFrame):
                             ax_pr.plot(recall_vals, precision_vals, color="#ec4899", linewidth=1.5, linestyle=":",
                                        label=pr_label, zorder=3)
 
+                        if std_ee_true is not None:
+                            precision_vals, recall_vals, _ = pr_curve(std_ee_true, std_ee_scores)
+                            pr_label = f"Standalone EE (PRC={std_ee_prc:.3f})" if std_ee_prc is not None else "Standalone EE"
+                            ax_pr.plot(recall_vals, precision_vals, color="#0ea5e9", linewidth=1.5, linestyle="-.",
+                                       label=pr_label, zorder=3)
+
                         if ml_true is not None:
                             precision_vals, recall_vals, _ = pr_curve(ml_true, ml_scores)
                             pr_label = f"ML Only (PRC={ml_prc:.3f})" if ml_prc is not None else "ML Only"
@@ -6002,7 +6023,7 @@ class MDRODashboardPanel(ctk.CTkFrame):
                         ax_pr.set_ylabel("Precision", fontsize=9, color=R_TEXT2)
                         ax_pr.set_xlim(-0.02, 1.02)
                         ax_pr.set_ylim(-0.02, 1.05)
-                        ax_pr.legend(fontsize=7, loc="upper right",
+                        ax_pr.legend(fontsize=6, loc="upper right",
                                      facecolor=R_CARD, edgecolor=R_GRID,
                                      labelcolor=R_TEXT2)
                         report_style_ax(ax_pr, "Precision-Recall Curve", integer_y=False)
