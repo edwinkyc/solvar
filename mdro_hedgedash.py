@@ -445,8 +445,8 @@ class MLEndemicEpidemicModel:
         n = 1.0 / max(self.alpha_, 1e-6)
         p = n / (n + expected_cases)
 
-        floor_thresh = np.floor(threshold)
-        prob_outbreak = 1.0 - nbinom.cdf(floor_thresh - 1, n, p)
+        k_thresh = np.ceil(threshold)
+        prob_outbreak = 1.0 - nbinom.cdf(k_thresh - 1, n, p)
 
         ci_lower = float(nbinom.ppf(0.025, n, p))
         ci_upper = float(nbinom.ppf(0.975, n, p))
@@ -952,6 +952,9 @@ class SOLVARPipeline:
                                   max_depth: int = 2,
                                   learning_rate: float = 0.05,
                                   force_continuous: bool = False):
+        # NOTE(naming): the XGBoost branch below uses objective='reg:squarederror'
+        # (conditional-mean), not a true Tweedie/Poisson-deviance objective.
+        # Name kept as-is to avoid touching call sites; comment only.
         if HAS_XGB:
             return XGBRegressor(
                 n_estimators=n_estimators, max_depth=max_depth,
@@ -1425,7 +1428,7 @@ class SOLVARPipeline:
         n_disp = 1.0 / max(alpha, 1e-6)
         mu_c = np.clip(np.asarray(mu, dtype=float), 1e-6, None)
         p = n_disp / (n_disp + mu_c)
-        return 1.0 - nbinom.cdf(np.floor(threshold) - 1, n_disp, p)
+        return 1.0 - nbinom.cdf(np.ceil(threshold) - 1, n_disp, p)
 
     @staticmethod
     def _compute_dynamic_outbreak_threshold(
@@ -1477,6 +1480,51 @@ class SOLVARPipeline:
         try:
             from sklearn.metrics import roc_curve, precision_recall_curve
 
+            # --- Fix 6.4: enforce min_recall as an actual constraint ---
+            # Step 1: among ROC thresholds with recall (tpr) >= min_recall,
+            # pick the one maximizing Youden's J.
+            best_j = -np.inf
+            best_thr_j = None
+            try:
+                fpr, tpr, roc_thr = roc_curve(y_true, y_prob)
+                youden = tpr - fpr
+                for i, thr in enumerate(roc_thr):
+                    if not np.isfinite(thr) or tpr[i] < min_recall:
+                        continue
+                    j = float(youden[i])
+                    if j > best_j:
+                        best_j = j
+                        best_thr_j = float(thr)
+            except Exception:
+                best_thr_j = None
+
+            # Step 2: among PR thresholds with recall >= min_recall,
+            # pick the one maximizing F1 (fallback/alternative).
+            best_f1 = -1.0
+            best_thr_f1 = None
+            try:
+                precision, recall, pr_thr = precision_recall_curve(y_true, y_prob)
+                for i, thr in enumerate(pr_thr):
+                    p = float(precision[i])
+                    r = float(recall[i])
+                    if r < min_recall:
+                        continue
+                    denom = p + r
+                    if denom <= 0:
+                        continue
+                    f1 = 2.0 * p * r / denom
+                    if f1 > best_f1:
+                        best_f1 = f1
+                        best_thr_f1 = float(thr)
+            except Exception:
+                best_thr_f1 = None
+
+            chosen = best_thr_j if best_thr_j is not None else best_thr_f1
+            if chosen is not None:
+                return float(np.clip(chosen, 0.05, max_threshold))
+
+            # Step 3: min_recall is unreachable given this score distribution —
+            # fall back to the original unconstrained Youden's J / F1 selection.
             best_j = -np.inf
             best_thr_j = None
             try:
@@ -1534,13 +1582,6 @@ class SOLVARPipeline:
         metrics.calibrated_threshold = avg_calibrated_threshold
         metrics.val_y_true = y_true.copy()
         metrics.val_y_scores = y_scores.copy()
-
-        try:
-            if y_scores is not None and len(y_scores) == len(y_true):
-                y_pred_binary = (np.asarray(y_scores, dtype=float)
-                                 >= float(avg_calibrated_threshold)).astype(int)
-        except Exception:
-            pass
 
         if metrics.n_validation < 3:
             return metrics
@@ -1982,8 +2023,33 @@ class SOLVARPipeline:
                                              brier_blend_init=_brier_blend_init,
                                              brier_blend_min=_brier_blend_min)
 
+        # Fix 6.7: t+2/t+3 outcomes are not observable at the origin where the
+        # forecast was made. Defer ensembler_t2/t3 updates in a queue keyed by
+        # the target period's row index, and release them only once the
+        # walk-forward cutoff `t` has advanced past that index — i.e. only once
+        # that period is genuinely part of the training past.
+        _pending_t2_updates: List[Tuple[int, np.ndarray, int]] = []
+        _pending_t3_updates: List[Tuple[int, np.ndarray, int]] = []
+
         for t in range(val_start, n, effective_step):
             if t >= n: break
+
+            if enable_ml_ensemble:
+                _still_pending_t2 = []
+                for _tgt_idx, _exp, _out in _pending_t2_updates:
+                    if _tgt_idx < t:
+                        ensembler_t2.update(_exp, _out)
+                    else:
+                        _still_pending_t2.append((_tgt_idx, _exp, _out))
+                _pending_t2_updates = _still_pending_t2
+
+                _still_pending_t3 = []
+                for _tgt_idx, _exp, _out in _pending_t3_updates:
+                    if _tgt_idx < t:
+                        ensembler_t3.update(_exp, _out)
+                    else:
+                        _still_pending_t3.append((_tgt_idx, _exp, _out))
+                _pending_t3_updates = _still_pending_t3
 
             X_train_full = X_all[:t]
             X_test_full = X_all[t: t + 1]
@@ -2334,12 +2400,14 @@ class SOLVARPipeline:
                     outbreak_true_t2.append(1 if actual_case_t2 >= outbreak_thr else 0)
                     outbreak_prob_t2.append(ee_preds_t2["prob_outbreak"])
                     if enable_ml_ensemble and experts_t2 is not None:
-                        ensembler_t2.update(experts_t2, 1 if actual_case_t2 >= outbreak_thr else 0)
+                        _pending_t2_updates.append(
+                            (t + 1, experts_t2, 1 if actual_case_t2 >= outbreak_thr else 0))
                 if _do_mh and ee_preds_t3 is not None and not np.isnan(actual_case_t3):
                     outbreak_true_t3.append(1 if actual_case_t3 >= outbreak_thr else 0)
                     outbreak_prob_t3.append(ee_preds_t3["prob_outbreak"])
                     if enable_ml_ensemble and experts_t3 is not None:
-                        ensembler_t3.update(experts_t3, 1 if actual_case_t3 >= outbreak_thr else 0)
+                        _pending_t3_updates.append(
+                            (t + 2, experts_t3, 1 if actual_case_t3 >= outbreak_thr else 0))
 
                 time_indices_list.append(t)
 
@@ -2384,14 +2452,6 @@ class SOLVARPipeline:
         metrics.val_outbreak_pred = np.array(outbreak_pred_list, dtype=int)
 
         metrics.calibrated_threshold_ee = float(np.mean(prob_thresholds_used)) if prob_thresholds_used else 0.10
-
-        try:
-            _ee_dec_thr = (metrics.calibrated_threshold_ee
-                           if metrics.calibrated_threshold_ee is not None else 0.5)
-            metrics.val_outbreak_pred = (outbreak_prob_arr >= _ee_dec_thr).astype(int)
-        except Exception:
-            pass
-
         unique_classes = np.unique(true_outbreak_arr)
         if len(unique_classes) >= 2 and len(np.unique(outbreak_prob_arr)) > 1:
             try:
@@ -3250,7 +3310,7 @@ class SensitivityAnalysisRunner:
         self.pipeline = forecaster.ml_pipeline
 
     @staticmethod
-    def _metrics_row(y_true, y_score) -> Dict[str, Any]:
+    def _metrics_row(y_true, y_score, thr: Optional[float] = None) -> Dict[str, Any]:
         row: Dict[str, Any] = {k: None for k in
                                ["auroc", "auroc_lo", "auroc_hi", "auprc", "auprc_lo", "auprc_hi",
                                 "sens", "sens_lo", "sens_hi", "spec", "spec_lo", "spec_hi"]}
@@ -3259,8 +3319,12 @@ class SensitivityAnalysisRunner:
         try:
             row["auroc"] = float(roc_auc_score(y_true, y_score))
             row["auprc"] = float(average_precision_score(y_true, y_score))
-            thr = SOLVARPipeline._select_train_only_threshold_with_recall_floor(
-                y_true, y_score, max_threshold=0.90)
+            if thr is None:
+                logger.debug(
+                    "Sensitivity metrics: no train-only threshold supplied — "
+                    "falling back to validation-set threshold selection (Sens/Spec only).")
+                thr = SOLVARPipeline._select_train_only_threshold_with_recall_floor(
+                    y_true, y_score, max_threshold=0.90)
             y_pred = (y_score >= thr).astype(int)
             tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
             row["sens"] = float(tp) / max(tp + fn, 1)
@@ -3306,7 +3370,8 @@ class SensitivityAnalysisRunner:
                         mdro_key=mdro_key, learning_rate=cache["learning_rate"],
                         max_depth=cache["max_depth"], n_estimators=cache["n_estimators"],
                         enable_ml_ensemble=True)
-                    row = self._metrics_row(ee_m.val_outbreak_true, ee_m.val_outbreak_prob)
+                    row = self._metrics_row(ee_m.val_outbreak_true, ee_m.val_outbreak_prob,
+                                            thr=ee_m.calibrated_threshold_ee)
                     row["n_validation"] = ee_m.n_validation
                     row["n_outbreaks"] = ee_m.n_outbreaks
                 except Exception as e:
@@ -3331,7 +3396,8 @@ class SensitivityAnalysisRunner:
                         mdro_key=mdro_key, learning_rate=cache["learning_rate"],
                         max_depth=cache["max_depth"], n_estimators=cache["n_estimators"],
                         enable_ml_ensemble=True)
-                    row = self._metrics_row(ee_m.val_outbreak_true, ee_m.val_outbreak_prob)
+                    row = self._metrics_row(ee_m.val_outbreak_true, ee_m.val_outbreak_prob,
+                                            thr=ee_m.calibrated_threshold_ee)
                     row["n_validation"] = ee_m.n_validation
                     row["n_outbreaks"] = ee_m.n_outbreaks
                 except Exception as e:
@@ -3362,7 +3428,8 @@ class SensitivityAnalysisRunner:
                         mdro_key=mdro_key, learning_rate=cache["learning_rate"],
                         max_depth=cache["max_depth"], n_estimators=cache["n_estimators"],
                         enable_ml_ensemble=True)
-                    row = self._metrics_row(ee_m.val_outbreak_true, ee_m.val_outbreak_prob)
+                    row = self._metrics_row(ee_m.val_outbreak_true, ee_m.val_outbreak_prob,
+                                            thr=ee_m.calibrated_threshold_ee)
                     row["n_validation"] = ee_m.n_validation
                     row["n_outbreaks"] = ee_m.n_outbreaks
                 except Exception as e:
@@ -3391,7 +3458,8 @@ class SensitivityAnalysisRunner:
                         mdro_key=mdro_key, learning_rate=cache["learning_rate"],
                         max_depth=cache["max_depth"], n_estimators=cache["n_estimators"],
                         enable_ml_ensemble=True)
-                    row = self._metrics_row(ee_m.val_outbreak_true, ee_m.val_outbreak_prob)
+                    row = self._metrics_row(ee_m.val_outbreak_true, ee_m.val_outbreak_prob,
+                                            thr=ee_m.calibrated_threshold_ee)
                     row["n_validation"] = ee_m.n_validation
                     row["n_outbreaks"] = ee_m.n_outbreaks
                     row["mean_lambda"] = ee_m.lambda_used
@@ -3422,7 +3490,8 @@ class SensitivityAnalysisRunner:
                     results.setdefault(mdro_key, {})
                     ee_m = ind.get(mdro_key, {}).get("ee_evaluation")
                     if ee_m is not None and ee_m.is_valid:
-                        row = self._metrics_row(ee_m.val_outbreak_true, ee_m.val_outbreak_prob)
+                        row = self._metrics_row(ee_m.val_outbreak_true, ee_m.val_outbreak_prob,
+                                                thr=ee_m.calibrated_threshold_ee)
                         row["n_validation"] = ee_m.n_validation
                         row["n_outbreaks"] = ee_m.n_outbreaks
                     else:
@@ -3455,7 +3524,7 @@ class SensitivityAnalysisRunner:
                 if scores is None or y_true is None or len(scores) != len(y_true):
                     row = self._metrics_row(None, None)
                 else:
-                    row = self._metrics_row(y_true, scores)
+                    row = self._metrics_row(y_true, scores, thr=ee_m.calibrated_threshold_ee)
                     row["n_validation"] = len(y_true)
                     row["n_outbreaks"] = int(np.sum(y_true == 1))
                 results[mdro_key][label] = row
@@ -3610,7 +3679,8 @@ class MDROForecaster:
                 if self._is_period_incomplete(last_date, freq,
                                               reference_date=self._max_data_date):
                     ip_count = int(ts["count"].iloc[-1])
-                    now = pd.Timestamp.now().normalize()
+                    now = self._max_data_date  # use dataset's max date, not wall-clock,
+                    # so historical/offline runs annotate correctly
                     if freq.startswith("W"):
                         ps = last_date - pd.Timedelta(days=6)
                         de = max((now - ps).days, 0); td = 7
@@ -4872,7 +4942,7 @@ class MDRODashboardPanel(ctk.CTkFrame):
                              pady=(0, 5), sticky="ew")
         ToolTip(self._agg_combo,
                 "• Daily: one count per day\n"
-                "• Weekly: Mon–Sun totals\n"
+                "• Weekly: Tue–Mon totals (pandas 'W-MON' anchor)\n"
                 "• Monthly: calendar-month totals")
 
         self._multihorizon_var = ctk.BooleanVar(value=self.config.INCLUDE_MULTIHORIZON)
@@ -5792,9 +5862,17 @@ class MDRODashboardPanel(ctk.CTkFrame):
                                 lines.append(f"  {label:<14s} {'N/A':>8s}")
 
                         lines.extend(["",
-                            f"  Validation periods : {cls_m.n_validation}",
-                            f"  Outbreak periods   : {cls_m.n_outbreaks}",
-                            f"  Non-outbreak       : {cls_m.n_non_outbreaks}"])
+                                      f"  Validation periods : {cls_m.n_validation}",
+                                      f"  Outbreak periods   : {cls_m.n_outbreaks}",
+                                      f"  Non-outbreak       : {cls_m.n_non_outbreaks}"])
+                        _cache_dbg = self.forecaster.ml_pipeline._wf_cache.get(mdro_key)
+                        if _cache_dbg is not None and cls_m.val_time_indices:
+                            try:
+                                _d0 = _cache_dbg["feat_df"]["date"].iloc[cls_m.val_time_indices[0]]
+                                _d1 = _cache_dbg["feat_df"]["date"].iloc[cls_m.val_time_indices[-1]]
+                                lines.append(f"  Validation window   : {_d0.date()} to {_d1.date()}")
+                            except Exception:
+                                pass
                         if cls_m.calibrated_threshold is not None:
                             lines.append(
                                 f"  Decision threshold : {cls_m.calibrated_threshold:.4f}")
