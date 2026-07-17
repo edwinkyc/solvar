@@ -7,7 +7,7 @@ SOLVAR is a hybrid endemic-epidemic machine learning framework designed for fore
 **Note:** This repository has been published for reference and preliminary evaluation. The methodology, framework, and findings are currently undergoing academic peer review and are awaiting full formal publication. 
 
 ## Usage & Database Requirements
-To run the standalone dashboard (`mdro_hedgedash.py`), the program expects a SQLite database containing your historical microbiological records. 
+To run the standalone dashboard (`solvar.py`), the program expects a SQLite database containing your historical microbiological records. 
 
 * **Default File Location:** `~/Documents/hospital_data.db` (You can also pass a custom path directly to the `launch_standalone()` function).
 * **Expected Table Name:** `patient_records`
@@ -25,4 +25,4 @@ Ensure you have the required dependencies installed (`pandas`, `numpy`, `scipy`,
 
 Run the script directly from your terminal:
 ```bash
-python mdro_hedgedash.py
+python solvar.py
