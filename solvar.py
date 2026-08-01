@@ -399,6 +399,9 @@ class EEEvaluationMetrics:
     val_prob_ml_informed_ee_expert: Optional[np.ndarray] = None
     val_prob_baseline_ee_expert: Optional[np.ndarray] = None
     val_prob_static_composite: Optional[np.ndarray] = None
+    ensembler_t1: Optional[Any] = None
+    ensembler_t2: Optional[Any] = None
+    ensembler_t3: Optional[Any] = None
 
 
 class MLEndemicEpidemicModel:
@@ -602,6 +605,11 @@ class DashboardConfig:
     ALERT_ENABLE_MEDIUM: bool = True
     ALERT_ENABLE_INFO: bool = True
     ALERT_ENABLE_PREDICTIVE: bool = True
+    ALERT_SOLVAR_CRITICAL_P: float = 0.80
+    ALERT_SOLVAR_CRITICAL_MARGIN: float = 0.40
+    ALERT_SOLVAR_HIGH_P: float = 0.60
+    ALERT_SOLVAR_HIGH_MARGIN: float = 0.25
+    ALERT_SOLVAR_MEDIUM_MARGIN: float = 0.10
     INCLUDE_MULTIHORIZON: bool = True
     DEDUP_WINDOW_DAYS: int = 7
     CP_WINDOW_DAYS: int = 7
@@ -938,6 +946,7 @@ class MDROAlert:
     value: float = 0.0
     timestamp: datetime = field(default_factory=datetime.now)
     shap_explanation: Optional[str] = None
+    is_predictive: bool = False
 
 class SOLVARPipeline:
     FORECAST_QUANTILES: Tuple[float, ...] = (0.10, 0.50, 0.90)
@@ -2495,7 +2504,268 @@ class SOLVARPipeline:
         metrics.val_prob_static_composite = (
             np.array(expert_static_composite_trace) if expert_static_composite_trace else None)
 
+        if enable_ml_ensemble:
+            for _tgt_idx, _exp, _out in _pending_t2_updates:
+                if _tgt_idx < n:
+                    ensembler_t2.update(_exp, _out)
+            for _tgt_idx, _exp, _out in _pending_t3_updates:
+                if _tgt_idx < n:
+                    ensembler_t3.update(_exp, _out)
+        metrics.ensembler_t1 = ensembler_t1
+        metrics.ensembler_t2 = ensembler_t2
+        metrics.ensembler_t3 = ensembler_t3
+
         return metrics
+
+    def _fit_hurdle_predict_fn(self, X_tr, y_beta_tr, w_tr,
+                               n_estimators: int, max_depth: int, learning_rate: float):
+
+        y_bin = (y_beta_tr > 0).astype(int)
+        n_pos = int(np.sum(y_bin))
+        n_neg = len(y_bin) - n_pos
+
+        clf = None
+        if (n_pos >= self.MIN_NONZERO_HURDLE and n_neg >= 3
+                and len(np.unique(y_bin)) == 2):
+            try:
+                if HAS_XGB:
+                    from xgboost import XGBClassifier
+                    clf = XGBClassifier(
+                        n_estimators=max(n_estimators // 2, 20),
+                        max_depth=max_depth, learning_rate=learning_rate,
+                        subsample=0.8, colsample_bytree=0.8,
+                        scale_pos_weight=float(n_neg / max(n_pos, 1)),
+                        objective="binary:logistic", eval_metric="aucpr",
+                        random_state=42, verbosity=0)
+                else:
+                    clf = LogisticRegression(
+                        penalty="l2", C=1.0, class_weight="balanced",
+                        max_iter=500, random_state=42, solver="lbfgs")
+                clf.fit(X_tr, y_bin, sample_weight=w_tr)
+            except Exception:
+                clf = None
+
+        nz = y_beta_tr > 0
+        reg = self._create_tweedie_estimator(
+            n_estimators=n_estimators, max_depth=max_depth,
+            learning_rate=learning_rate)
+        if int(np.sum(nz)) >= self.MIN_NONZERO_REGRESSOR:
+            reg.fit(X_tr[nz], y_beta_tr[nz], sample_weight=w_tr[nz])
+        else:
+            reg.fit(X_tr, y_beta_tr, sample_weight=w_tr)
+
+        _emp_rate = n_pos / max(len(y_bin), 1)
+
+        def _predict(Xq):
+            mag = np.maximum(reg.predict(Xq), 0.0)
+            p = (np.clip(clf.predict_proba(Xq)[:, 1], 0.0, 1.0)
+                 if clf is not None
+                 else np.full(Xq.shape[0], _emp_rate, dtype=float))
+            return np.maximum(p * mag, 0.0)
+
+        return _predict
+
+    def _compute_prospective_solvar_probabilities(
+            self, feat_df, feature_cols, target_col, incident_cases,
+            colonization_pressure, *, horizon=3,
+            outbreak_z_score=None, outbreak_rolling_window=None,
+            outbreak_min_floor=None, learning_rate=0.05, max_depth=2,
+            n_estimators=50, ee_metrics=None):
+
+        if not HAS_SKLEARN:
+            return None
+        from sklearn.preprocessing import StandardScaler
+
+        n = len(feat_df)
+        if n < max(self.config.ML_MIN_DATA_POINTS, 20) or horizon < 1:
+            return None
+
+        eff_z = outbreak_z_score if outbreak_z_score is not None else self.config.OUTBREAK_Z_SCORE
+        eff_rw = outbreak_rolling_window if outbreak_rolling_window is not None else self.config.OUTBREAK_ROLLING_WINDOW
+        eff_mf = outbreak_min_floor if outbreak_min_floor is not None else self.config.OUTBREAK_MIN_FLOOR
+
+        try:
+            X_all = feat_df[feature_cols].values
+            feature_names = list(feature_cols)
+            y_cases = np.asarray(incident_cases, dtype=float)
+            y_beta = np.maximum(feat_df[target_col].values.astype(float), 0.0)
+            cp = np.asarray(colonization_pressure, dtype=float)
+
+            outbreak_thr = self._compute_dynamic_outbreak_threshold(
+                y_cases, z_score=eff_z, rolling_window=eff_rw, min_floor=eff_mf)
+            y_binary = (y_cases >= outbreak_thr).astype(int)
+            base_rate = float(np.mean(y_binary)) if len(y_binary) else 0.0
+
+            _tr_mean = float(np.mean(y_cases))
+            _tr_var = float(np.var(y_cases, ddof=1)) if len(y_cases) > 1 else _tr_mean
+            _tr_odi = _tr_var / max(_tr_mean, 0.01)
+
+            if _tr_odi < 3.0:   _abs_cap = 4
+            elif _tr_odi < 6.0: _abs_cap = 6
+            else:               _abs_cap = self.config.ML_ABSOLUTE_MAX_FEATURES
+            _max_feat = min(max(int(n * self.config.ML_MAX_FEATURE_SAMPLE_RATIO), 3), _abs_cap)
+
+            X_sel = X_all
+            if X_sel.shape[1] > _max_feat or X_sel.shape[1] > 5:
+                try:
+                    _keep, _names = self._select_features_lasso(
+                        X_sel, y_beta, feature_names, _max_feat,
+                        min_features=min(3, _max_feat))
+                    X_sel = X_sel[:, _keep]; feature_names = list(_names)
+                except Exception:
+                    pass
+            try:
+                _keepc, _, _ = self._get_correlation_pruned_indices(
+                    X_sel, y_beta, feature_names,
+                    corr_threshold=self.config.ML_CORRELATION_PRUNE_THRESHOLD)
+                X_sel = X_sel[:, _keepc]
+            except Exception:
+                pass
+
+            scaler = StandardScaler()
+            X_sc = scaler.fit_transform(X_sel)
+            X_last = X_sc[-1:]
+
+            cp_safe = np.maximum(cp, 1.0)
+            cp_last = float(cp_safe[-1])
+            cp_naive_scale = max(float(np.mean(cp_safe)), 1.0)
+
+            idx = np.arange(n, dtype=float)
+            decay_ratio = getattr(self.config, "ML_DECAY_HALF_LIFE_RATIO", 0.35)
+            half_life = max(n * decay_ratio, 1.0)
+            w_time = 0.5 ** ((n - 1 - idx) / half_life)
+            w_time = w_time * (len(w_time) / max(np.sum(w_time), 1e-8))
+            combined_weights = cp_safe * w_time
+
+            _naive_beta_const = (float(np.average(y_beta, weights=combined_weights))
+                                 if np.sum(combined_weights) > 0 else float(np.mean(y_beta)))
+
+            # Feature-vs-naive blend weight (OOS-MSE), mirroring walk-forward
+            _w_feat = 0.5
+            oos_beta = np.full(n, _naive_beta_const, dtype=float)
+            try:
+                _oos = np.full(n, np.nan, dtype=float)
+                _n_cv = min(3, max(2, n // 10))
+                for _tri, _tei in TimeSeriesSplit(n_splits=_n_cv).split(X_sc):
+                    if len(_tri) < self.MIN_NONZERO_REGRESSOR:
+                        continue
+                    _pf = self._fit_hurdle_predict_fn(
+                        X_sc[_tri], y_beta[_tri], combined_weights[_tri],
+                        n_estimators, max_depth, learning_rate)
+                    _oos[_tei] = np.maximum(_pf(X_sc[_tei]), 0.0)
+                _insample = np.maximum(self._fit_hurdle_predict_fn(
+                    X_sc, y_beta, combined_weights,
+                    n_estimators, max_depth, learning_rate)(X_sc), 0.0)
+                _nan = ~np.isfinite(_oos)
+                _oos[_nan] = _insample[_nan]
+                oos_beta = _oos
+                _mse_feat = float(np.mean((oos_beta - y_beta) ** 2)) + 1e-8
+                _mse_naive = float(np.mean((_naive_beta_const - y_beta) ** 2)) + 1e-8
+                _w_feat = float(np.clip(_mse_naive / (_mse_feat + _mse_naive), 0.05, 0.95))
+            except Exception:
+                pass
+
+            cp_lag = np.roll(cp_safe, 1); cp_lag[0] = cp_safe[0]
+            y_lag1 = np.roll(y_cases, 1); y_lag1[0] = 0.0
+
+            ee_model = MLEndemicEpidemicModel()
+            ee_model.optimization_upper_bound = float(getattr(self.config, "EE_LAMBDA_UPPER_BOUND", 3.0))
+            ee_model.fit(oos_beta * cp_lag, y_cases, y_lag1)
+
+            ee_model_naive = MLEndemicEpidemicModel()
+            ee_model_naive.optimization_upper_bound = float(getattr(self.config, "EE_LAMBDA_UPPER_BOUND", 3.0))
+            ee_model_naive.fit(np.full(n, _naive_beta_const) * cp_naive_scale, y_cases, y_lag1)
+
+            def _get_ens(j):
+                attr = {0: "ensembler_t1", 1: "ensembler_t2", 2: "ensembler_t3"}.get(j)
+                e = getattr(ee_metrics, attr, None) if (attr and ee_metrics is not None) else None
+                if e is not None:
+                    return e
+                return OnlineExpertEnsembler(
+                    3,
+                    eta=float(getattr(self.config, "SOLVAR_HEDGE_AUROC_ETA", 6.0)),
+                    brier_eta=float(getattr(self.config, "SOLVAR_HEDGE_BRIER_ETA", 0.5)),
+                    min_weight=float(getattr(self.config, "SOLVAR_HEDGE_MIN_WEIGHT", 0.01)),
+                    min_class_count=int(getattr(self.config, "SOLVAR_HEDGE_MIN_CLASS_COUNT", 2)),
+                    brier_blend_init=float(getattr(self.config, "SOLVAR_HEDGE_BRIER_BLEND_INIT", 0.30)),
+                    brier_blend_min=float(getattr(self.config, "SOLVAR_HEDGE_BRIER_BLEND_MIN", 0.03)))
+
+            p_ml_list, p_ml_ee_list, p_ee_list, p_solvar_list, exp_cases_list = [], [], [], [], []
+            y_lag_feat = float(y_cases[-1])
+            y_lag_naive = float(y_cases[-1])
+
+            for j in range(horizon):
+                h = j + 1  # forecast distance in periods
+
+                # Expert 1: direct ML classifier (t+h)
+                p_ml_j = None
+                try:
+                    if n - h >= 8:
+                        _p, _ptr, _ = self._fit_direct_binary_classifier(
+                            X_sc[: n - h], y_binary[h: n],
+                            combined_weights[: n - h], X_last, _tr_odi)
+                        p_ml_j = _p if _ptr is not None else None
+                except Exception:
+                    p_ml_j = None
+
+                # Expert 2: ML-informed EE (t+h)
+                try:
+                    if n - h >= 8:
+                        _pfn = self._fit_hurdle_predict_fn(
+                            X_sc[: n - h], y_beta[h: n],
+                            combined_weights[: n - h],
+                            n_estimators, max_depth, learning_rate)
+                        beta_hat = max(_w_feat * float(_pfn(X_last)[0])
+                                       + (1.0 - _w_feat) * _naive_beta_const, 0.0)
+                    else:
+                        beta_hat = _naive_beta_const
+                except Exception:
+                    beta_hat = _naive_beta_const
+
+                pred_feat = ee_model.predict(beta_hat * max(cp_last, 1.0), y_lag_feat, outbreak_thr)
+                p_ml_ee_j = float(np.clip(pred_feat["prob_outbreak"], 1e-3, 1 - 1e-3))
+                exp_cases_j = float(max(pred_feat["expected_cases"], 0.0))
+
+                # Expert 3: baseline EE (t+h)
+                pred_naive = ee_model_naive.predict(
+                    _naive_beta_const * cp_naive_scale, y_lag_naive, outbreak_thr)
+                p_ee_j = float(np.clip(pred_naive["prob_outbreak"], 1e-3, 1 - 1e-3))
+
+                if p_ml_j is None:
+                    p_ml_j = p_ee_j
+                p_ml_j = float(np.clip(p_ml_j, 1e-3, 1 - 1e-3))
+
+                experts = np.array([p_ml_j, p_ml_ee_j, p_ee_j])
+                p_solvar_j = float(_get_ens(j).combine(experts))
+
+                p_ml_list.append(p_ml_j)
+                p_ml_ee_list.append(p_ml_ee_j)
+                p_ee_list.append(p_ee_j)
+                p_solvar_list.append(p_solvar_j)
+                exp_cases_list.append(exp_cases_j)
+
+                y_lag_feat = exp_cases_j
+                y_lag_naive = float(max(pred_naive["expected_cases"], 0.0))
+
+            if ee_metrics is not None and getattr(ee_metrics, "val_prob_thresholds_per_step", None):
+                decision_thr = float(ee_metrics.val_prob_thresholds_per_step[-1])
+            elif ee_metrics is not None and getattr(ee_metrics, "calibrated_threshold_ee", None) is not None:
+                decision_thr = float(ee_metrics.calibrated_threshold_ee)
+            else:
+                decision_thr = float(np.clip(base_rate * 1.25, 0.12, 0.45))
+
+            return {
+                "p_ml": p_ml_list, "p_ml_ee": p_ml_ee_list, "p_ee": p_ee_list,
+                "p_solvar": p_solvar_list, "expected_cases": exp_cases_list,
+                "decision_threshold": decision_thr,
+                "outbreak_threshold": float(outbreak_thr),
+                "base_rate": base_rate,
+                "lambda_used": float(ee_model.lambda_),
+                "alpha_used": float(ee_model.alpha_),
+            }
+        except Exception as e:
+            logger.debug(f"Prospective SOLVAR probability computation failed: {e}")
+            return None
 
     def _walk_forward_naive_evaluate(
             self,
@@ -2794,6 +3064,7 @@ class SOLVARPipeline:
         feature_correlation_matrices: Dict[str, pd.DataFrame] = {}
         beta_t_stats: Dict[str, Dict[str, float]] = {}
         ee_evaluation_all: Dict[str, "EEEvaluationMetrics"] = {}
+        solvar_prob_forecasts: Dict[str, Dict[str, Any]] = {}
         standalone_ee_all: Dict[str, "EEEvaluationMetrics"] = {}
         naive_metrics_all: Dict[str, ClassificationMetrics] = {}
         arima_metrics_all: Dict[str, ClassificationMetrics] = {}
@@ -3161,6 +3432,25 @@ class SOLVARPipeline:
                 ee_evaluation_all[mdro_key] = EEEvaluationMetrics()
 
             try:
+                solvar_probs = self._compute_prospective_solvar_probabilities(
+                    feat_df=feat_df, feature_cols=original_feature_cols,
+                    target_col=target_col, incident_cases=incident_aligned,
+                    colonization_pressure=feat_df["colonization_pressure"].values.astype(float),
+                    horizon=3 if getattr(self.config, "INCLUDE_MULTIHORIZON", True) else 1,
+                    outbreak_z_score=eff_z, outbreak_rolling_window=eff_rw,
+                    outbreak_min_floor=eff_mf, learning_rate=eff_lr,
+                    max_depth=eff_md, n_estimators=eff_ne,
+                    ee_metrics=ee_evaluation_all.get(mdro_key),
+                )
+                if solvar_probs is not None:
+                    _cls_pf = classification_metrics_all.get(mdro_key)
+                    if _cls_pf is not None and getattr(_cls_pf, "calibrated_threshold", None) is not None:
+                        solvar_probs["ml_decision_threshold"] = float(_cls_pf.calibrated_threshold)
+                    solvar_prob_forecasts[mdro_key] = solvar_probs
+            except Exception as e:
+                logger.debug(f"{mdro_key}: prospective SOLVAR probabilities failed: {e}")
+
+            try:
                 feat_df_empty = feat_df.copy()
                 feat_df_empty["dummy_const"] = 1.0
                 _const_cp = np.full_like(
@@ -3288,6 +3578,7 @@ class SOLVARPipeline:
             "anomaly_scores": anomaly_scores,
             "anomaly_mask": anomaly_mask,
             "ee_evaluation": ee_evaluation_all,
+            "solvar_prob_forecasts": solvar_prob_forecasts,
             "standalone_ee_metrics": standalone_ee_all,
             "naive_metrics": naive_metrics_all,
             "arima_metrics": arima_metrics_all,
@@ -3747,6 +4038,9 @@ class MDROForecaster:
                 ee_e = self._ml_results.get("ee_evaluation", {}).get(mdro_key)
                 if ee_e is not None:
                     self._indicators[mdro_key]["ee_evaluation"] = ee_e
+                spf = self._ml_results.get("solvar_prob_forecasts", {}).get(mdro_key)
+                if spf is not None:
+                    self._indicators[mdro_key]["solvar_prob_forecast"] = spf
 
             if self._ml_results.get("anomaly_scores") is not None:
                 self._indicators["_global_anomaly_scores"] = self._ml_results["anomaly_scores"]
@@ -3761,6 +4055,7 @@ class MDROForecaster:
     def generate_alerts(self) -> List[MDROAlert]:
         self._alerts = []
         shap_dict = self._ml_results.get("shap_explanations", {}) if self._ml_results else {}
+        prob_fc_dict = self._ml_results.get("solvar_prob_forecasts", {}) if self._ml_results else {}
 
         for mdro_key, ind in self._indicators.items():
             if mdro_key.startswith("_"):
@@ -3770,50 +4065,76 @@ class MDROForecaster:
                 continue
             shap_text = shap_dict.get(mdro_key)
 
-            ml_fc_pred = ind.get("ml_forecast")
-            ee_fc_pred = ind.get("ee_forecast")
-            raw_data = ind.get("raw", np.array([]))
+            prob_fc = prob_fc_dict.get(mdro_key) or ind.get("solvar_prob_forecast")
+            if not prob_fc:
+                continue
 
-            if len(raw_data) >= 10:
-                pred_outbreak_thr = SOLVARPipeline._compute_dynamic_outbreak_threshold(
-                    raw_data,
-                    z_score=self.config.OUTBREAK_Z_SCORE,
-                    rolling_window=self.config.OUTBREAK_ROLLING_WINDOW,
-                    min_floor=self.config.OUTBREAK_MIN_FLOOR,
-                )
+            p_solvar = list(prob_fc.get("p_solvar") or [])
+            p_ml = list(prob_fc.get("p_ml") or [])
+            exp_cases = list(prob_fc.get("expected_cases") or [])
+            decision_thr = prob_fc.get("decision_threshold")
+            ml_thr = prob_fc.get("ml_decision_threshold")
+            ob_cases_thr = prob_fc.get("outbreak_threshold")
 
-                if ml_fc_pred is not None and len(ml_fc_pred) > 0:
-                    next_ml = float(ml_fc_pred[0])
-                    if next_ml >= pred_outbreak_thr:
-                        pct_over = ((next_ml - pred_outbreak_thr) / max(pred_outbreak_thr, 1.0)) * 100
-                        self._alerts.append(MDROAlert(
-                            severity="high" if pct_over > 30 else "medium",
-                            mdro_type=mdro_key,
-                            title=f"{defn.display_name} — ML Predicted Surge (Next Period)",
-                            message=(
-                                f"ML forecast: {next_ml:.1f} cases "
-                                f"(threshold: {pred_outbreak_thr:.1f}). "
-                                f"{pct_over:.0f}% above outbreak threshold."
-                            ),
-                            value=next_ml,
-                            shap_explanation=shap_text,
-                        ))
+            if not p_solvar or decision_thr is None:
+                continue
+            thr = float(decision_thr)
 
-                if ee_fc_pred is not None and len(ee_fc_pred) > 0:
-                    next_ee = float(ee_fc_pred[0])
-                    if next_ee >= pred_outbreak_thr:
-                        pct_over = ((next_ee - pred_outbreak_thr) / max(pred_outbreak_thr, 1.0)) * 100
-                        self._alerts.append(MDROAlert(
-                            severity="high" if pct_over > 50 else "medium",
-                            mdro_type=mdro_key,
-                            title=f"{defn.display_name} — SOLVAR Surge Forecast (Next Period)",
-                            message=(
-                                f"SOLVAR: {next_ee:.1f} cases "
-                                f"(threshold: {pred_outbreak_thr:.1f}). "
-                                f"{pct_over:.0f}% above outbreak threshold."
-                            ),
-                            value=next_ee,
-                        ))
+            # ── t+1: ensembled SOLVAR outbreak probability ──
+            p1 = float(np.clip(p_solvar[0], 0.0, 1.0))
+            if p1 >= thr:
+                margin = p1 - thr
+                if p1 >= self.config.ALERT_SOLVAR_CRITICAL_P or margin >= self.config.ALERT_SOLVAR_CRITICAL_MARGIN:
+                    severity = "critical"
+                elif p1 >= self.config.ALERT_SOLVAR_HIGH_P or margin >= self.config.ALERT_SOLVAR_HIGH_MARGIN:
+                    severity = "high"
+                elif margin >= self.config.ALERT_SOLVAR_MEDIUM_MARGIN:
+                    severity = "medium"
+                else:
+                    severity = "info"
+
+                msg = (f"Ensembled P(outbreak next period) = {p1:.2f} vs "
+                       f"calibrated decision threshold {thr:.2f}")
+                if ob_cases_thr is not None:
+                    msg += f" (outbreak definition ≈ {ob_cases_thr:.0f} cases)"
+                msg += "."
+                if exp_cases:
+                    msg += f" Expected cases ≈ {float(exp_cases[0]):.1f}."
+
+                self._alerts.append(MDROAlert(
+                    severity=severity, mdro_type=mdro_key,
+                    title=f"{defn.display_name} — SOLVAR Outbreak Risk (Next Period)",
+                    message=msg, value=p1,
+                    shap_explanation=shap_text, is_predictive=True))
+
+            # ── t+1: direct ML expert (secondary evidence) ──
+            if p_ml and ml_thr is not None:
+                p_ml1 = float(np.clip(p_ml[0], 0.0, 1.0))
+                if p_ml1 >= float(ml_thr) and p1 < thr:
+                    self._alerts.append(MDROAlert(
+                        severity="medium", mdro_type=mdro_key,
+                        title=f"{defn.display_name} — ML Expert Outbreak Risk (Next Period)",
+                        message=(f"Direct ML expert P(outbreak) = {p_ml1:.2f} exceeds its "
+                                 f"calibrated threshold {float(ml_thr):.2f}, although the "
+                                 f"ensembled SOLVAR probability ({p1:.2f}) remains below "
+                                 f"its threshold ({thr:.2f})."),
+                        value=p_ml1, shap_explanation=shap_text, is_predictive=True))
+
+            # ── t+2/t+3: early warning for resource pre-planning ──
+            if (getattr(self.config, "INCLUDE_MULTIHORIZON", True)
+                    and len(p_solvar) >= 2 and p1 < thr):
+                later = [(f"t+{j + 2}", float(np.clip(p_solvar[j], 0.0, 1.0)))
+                         for j in range(1, len(p_solvar)) if p_solvar[j] >= thr]
+                if later:
+                    horizon_str = ", ".join(f"{h}: P = {v:.2f}" for h, v in later)
+                    self._alerts.append(MDROAlert(
+                        severity="info", mdro_type=mdro_key,
+                        title=f"{defn.display_name} — SOLVAR Early Warning (t+2/t+3)",
+                        message=(f"Outbreak probability exceeds the calibrated threshold at an "
+                                 f"extended horizon ({horizon_str}; threshold {thr:.2f}). "
+                                 f"Supports resource pre-planning without committing acute "
+                                 f"interventions."),
+                        value=max(v for _, v in later), is_predictive=True))
 
         anomaly_mask = self._indicators.get("_global_anomaly_mask")
         if anomaly_mask is not None and len(anomaly_mask) > 0:
@@ -3834,20 +4155,13 @@ class MDROForecaster:
             "medium": self.config.ALERT_ENABLE_MEDIUM,
             "info": self.config.ALERT_ENABLE_INFO,
         }
-        self._alerts = [
-            a for a in self._alerts
-            if severity_toggle_map.get(a.severity, True)
-        ]
+        self._alerts = [a for a in self._alerts if severity_toggle_map.get(a.severity, True)]
 
         if not self.config.ALERT_ENABLE_PREDICTIVE:
-            self._alerts = [
-                a for a in self._alerts
-                if "Predicted Surge" not in a.title and "EE Surge" not in a.title
-            ]
+            self._alerts = [a for a in self._alerts if not a.is_predictive]
 
         self._alerts.sort(
             key=lambda a: {"critical": 0, "high": 1, "medium": 2, "info": 3}.get(a.severity, 9))
-
         return self._alerts
 
     def run_pipeline(self, df: pd.DataFrame, aggregation: str = "daily",
@@ -7170,7 +7484,7 @@ def launch_standalone(db_path=None):
         except Exception as e:
             logger.error(f"Could not read database: {e}")
     root = ctk.CTk()
-    root.title("Solvar (Stochastic Outbreak Learning and Variance-Aware Regression) GUI v0.1.1 Public Beta Build 1040")
+    root.title("Solvar (Stochastic Outbreak Learning and Variance-Aware Regression) GUI v0.1.1 Public Beta Build 1041")
     root.geometry("1400x900")
     ctk.set_appearance_mode("dark")
     panel = MDRODashboardPanel(root)
