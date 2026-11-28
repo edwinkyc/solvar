@@ -6,9 +6,9 @@ A hybrid endemic–epidemic machine-learning framework and desktop dashboard for
 
 SOLVAR converts routine microbiology records into organism-specific incidence trends, expected-case forecasts, and calibrated probabilities of statistically high-incidence periods up to three weeks ahead. It is designed to support earlier infection prevention and control (IPC) review, ward prioritisation, and resource planning.
 
-> **Current release:** `v0.2` 
-> **Research article:** [npj Antimicrobials and Resistance — Article in Press](https://doi.org/10.1038/s44259-026-00300-w)  
-> **License:** [GNU General Public License v3.0](LICENSE)
+- **Current release:** `v0.2` 
+- **Research article:** [npj Antimicrobials and Resistance — Article in Press](https://doi.org/10.1038/s44259-026-00300-w)  
+- **License:** [GNU General Public License v3.0](LICENSE)
 
 ## Why SOLVAR?
 
