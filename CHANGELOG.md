@@ -1,9 +1,5 @@
 # Changelog
 
-Notable changes to SOLVAR are documented in this file. This release history compares the local `v0.2` demonstration build with the `v0.1.1` Public Beta currently published on GitHub.
-
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow the identifiers displayed by the corresponding source builds.
-
 ## [v0.2] — 2026-11-28
 
 ### Added
