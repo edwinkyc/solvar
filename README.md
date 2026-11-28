@@ -164,7 +164,7 @@ solvar/
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for changes from `v0.1.1` to the current `v0.2-demo` demonstration release.
+See [CHANGELOG.md](CHANGELOG.md)
 
 ## Citation
 
